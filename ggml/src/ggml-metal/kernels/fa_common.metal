@@ -4,6 +4,9 @@ constant bool FC_flash_attn_ext_has_bias  [[function_constant(FC_FLASH_ATTN_EXT 
 constant bool FC_flash_attn_ext_has_scap  [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
 constant bool FC_flash_attn_ext_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
 
+// read the KV cells through the block lists of kernel_flash_attn_ext_idx, args.ne11 is then the capacity of a list in cells
+constant bool FC_flash_attn_ext_has_idx [[function_constant(FC_FLASH_ATTN_EXT + 5)]];
+
 constant bool FC_flash_attn_ext_bc_mask [[function_constant(FC_FLASH_ATTN_EXT + 10)]];
 
 //constant float FC_flash_attn_ext_scale         [[function_constant(FC_FLASH_ATTN_EXT + 10)]];
@@ -123,11 +126,16 @@ void kernel_flash_attn_ext_impl(
         pm2[jj] = (device const half2 *) ((device const char *) mask + (iq1 + j)*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33);
     }
 
+    device const int * idx = (device const int *) blk;
+
     {
         const int32_t nblk1 = ((args.ne01 + Q - 1)/Q);
         const int32_t nblk0 = ((args.ne11 + C - 1)/C);
 
-        blk += (((iq3%args.ne33)*args.ne32 + (iq2%args.ne32))*nblk1 + iq1/Q)*nblk0;
+        const int64_t iblk = (int64_t)(((iq3%args.ne33)*args.ne32 + (iq2%args.ne32))*nblk1 + iq1/Q)*nblk0;
+
+        blk += iblk;
+        idx += iblk*(C/8);
     }
 
     {
@@ -235,8 +243,23 @@ void kernel_flash_attn_ext_impl(
 
             char blk_cur = 1;
 
-            // read the mask into shared mem
-            if (FC_flash_attn_ext_has_mask) {
+            // the 8-cell blocks of this chunk
+            device const int * idx_cur = idx + ic0*(C/8);
+
+            if (FC_flash_attn_ext_has_idx) {
+                if (idx_cur[0] < 0) {
+                    break;
+                }
+
+                const int ib = idx_cur[tiisg/4];
+
+                FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+                    const short j = jj*NSG + sgitg;
+
+                    sm2[j*SH + tiisg] = ib >= 0 && (iq1 + j) < args.ne31 ? pm2[jj][4*ib + tiisg%4] : half2(-MAXHALF, -MAXHALF);
+                }
+            } else if (FC_flash_attn_ext_has_mask) {
+                // read the mask into shared mem
                 blk_cur = blk[ic0];
 
                 if (blk_cur == 0) {
@@ -305,6 +328,10 @@ void kernel_flash_attn_ext_impl(
                 constexpr short NC = (C/8)/NSG;
 
                 FOR_UNROLL (short cc = 0; cc < NC; ++cc) {
+                    if (FC_flash_attn_ext_has_idx) {
+                        pk = (device const k_t *) (k + 8*max(0, idx_cur[cc*NSG + sgitg])*args.nb11);
+                    }
+
                     qk8x8_t mqk = make_filled_simdgroup_matrix<qk_t, 8>((qk_t) 0.0f);
 
                     if (DK % 16 != 0) {
@@ -487,6 +514,10 @@ void kernel_flash_attn_ext_impl(
 
                         if (DV <= 64) {
                             FOR_UNROLL (short cc = 0; cc < C/8; ++cc) {
+                                if (FC_flash_attn_ext_has_idx) {
+                                    pv = (device const v_t *) (v + 8*max(0, idx_cur[cc])*args.nb21) + 8*sgitg;
+                                }
+
                                 s8x8_t vs;
                                 simdgroup_load(vs, ss + 8*cc, SH, 0, false);
 
@@ -506,6 +537,13 @@ void kernel_flash_attn_ext_impl(
                             constexpr short NC = (C/8)/2;
 
                             FOR_UNROLL (short cc = 0; cc < NC; ++cc) {
+                                device const v_t * pv1 = pv + 8*NS20;
+
+                                if (FC_flash_attn_ext_has_idx) {
+                                    pv  = (device const v_t *) (v + 8*max(0, idx_cur[2*cc + 0])*args.nb21) + 8*sgitg;
+                                    pv1 = (device const v_t *) (v + 8*max(0, idx_cur[2*cc + 1])*args.nb21) + 8*sgitg;
+                                }
+
                                 s8x8_t vs[2];
 
                                 simdgroup_load(vs[0], ss + 16*cc + 0, SH, 0, false);
@@ -514,10 +552,10 @@ void kernel_flash_attn_ext_impl(
                                 FOR_UNROLL (short ii = 0; ii < NO/2; ++ii) {
                                     v8x8_t mv[4];
 
-                                    simdgroup_load(mv[0], pv + 0*NSG + 16*ii*NSG + 0*8*NS20, NS20, 0, false);
-                                    simdgroup_load(mv[1], pv + 8*NSG + 16*ii*NSG + 0*8*NS20, NS20, 0, false);
-                                    simdgroup_load(mv[2], pv + 0*NSG + 16*ii*NSG + 1*8*NS20, NS20, 0, false);
-                                    simdgroup_load(mv[3], pv + 8*NSG + 16*ii*NSG + 1*8*NS20, NS20, 0, false);
+                                    simdgroup_load(mv[0], pv  + 0*NSG + 16*ii*NSG, NS20, 0, false);
+                                    simdgroup_load(mv[1], pv  + 8*NSG + 16*ii*NSG, NS20, 0, false);
+                                    simdgroup_load(mv[2], pv1 + 0*NSG + 16*ii*NSG, NS20, 0, false);
+                                    simdgroup_load(mv[3], pv1 + 8*NSG + 16*ii*NSG, NS20, 0, false);
 
                                     simdgroup_multiply_accumulate(lo[2*ii + 0], vs[0], mv[0], lo[2*ii + 0]);
                                     simdgroup_multiply_accumulate(lo[2*ii + 1], vs[0], mv[1], lo[2*ii + 1]);
