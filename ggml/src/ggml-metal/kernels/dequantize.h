@@ -472,12 +472,12 @@ void dequantize_q2_K(device const block_q2_K *xb, short il, thread type4x4 & reg
 template <typename type4x4>
 void dequantize_q3_K(device const block_q3_K *xb, short il, thread type4x4 & reg) {
     const half d_all = xb->d;
-    device const uint8_t * q = (device const uint8_t *)xb->qs;
-    device const uint8_t * h = (device const uint8_t *)xb->hmask;
+    device const packed_uchar4 * q = (device const packed_uchar4 *)xb->qs;
+    device const packed_uchar4 * h = (device const packed_uchar4 *)xb->hmask;
     device const int8_t * scales = (device const int8_t *)xb->scales;
 
-    q = q + 32 * (il/8) + 16 * (il&1);
-    h = h + 16 * (il&1);
+    q = q + 8 * (il/8) + 4 * (il&1);
+    h = h + 4 * (il&1);
     uint8_t m = 1 << (il/2);
     uint16_t kmask1 = (il/4)>1 ? ((il/4)>2 ? 192 : 48) : \
                                  ((il/4)>0 ? 12  : 3);
@@ -493,9 +493,13 @@ void dequantize_q3_K(device const block_q3_K *xb, short il, thread type4x4 & reg
     const uint8_t mask = il>1 ? (il>2 ? 192    : 48)     : (il>0 ? 12    : 3);
     dl *= coef;
 
-    for (int i = 0; i < 16; ++i) {
-        reg[i/4][i%4] = (typename value_type<type4x4>::type) (dl * (q[i] & mask) - (h[i] & m ? 0 : ml));
+    float4x4 reg_f;
+
+    for (int i = 0; i < 4; ++i) {
+        reg_f[i] = dl * float4(uchar4(q[i]) & mask) - select(float4(ml), float4(0.f), (uchar4(h[i]) & m) != 0);
     }
+
+    reg = (type4x4) reg_f;
 }
 
 static inline uchar2 get_scale_min_k4_just2(int j, int k, device const uchar * q) {

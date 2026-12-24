@@ -3057,13 +3057,11 @@ size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
 size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
     assert(op->op == GGML_OP_MUL_MAT_ID);
 
-    const int64_t ne02 = op->src[0]->ne[2]; // n_expert
     const int64_t ne20 = op->src[2]->ne[0]; // n_expert_used
     const int64_t ne21 = op->src[2]->ne[1]; // n_token
 
-    // one entry per (expert used, token) pair of ids plus one padding slot per expert
-    // (see kernel_mul_mm_id_map0)
-    return ggml_type_size(GGML_TYPE_I32)*(ne20*ne21 + ne02);
+    // one entry per (expert used, token) pair of ids (see kernel_mul_mm_id_map0)
+    return ggml_type_size(GGML_TYPE_I32)*(ne20*ne21);
 }
 
 static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
@@ -3145,6 +3143,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                 /*.nb1  =*/ nb1,
                 /*.nb2  =*/ nb2,
                 /*.nb21 =*/ nb21,
+                /*.ne20 =*/ ne20,
             };
 
             auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_zero(lib);
@@ -3154,7 +3153,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
             ggml_metal_encoder_set_buffer  (enc, bid_dst,  2);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, ne20, ne21, 1, 32, 1, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne21, 1, 1, 32, 1, 1);
         }
 
         // this barrier is always needed because the next kernel has to wait for the id maps to be computed

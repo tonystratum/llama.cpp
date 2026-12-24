@@ -1383,8 +1383,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(g
         ggml_metal_cv_free(cv);
     }
 
-    // per expert: entry count + base offset, followed by the staging of the ids of ntg tokens
-    res.smem = 2*(size_t) ne02*sizeof(uint32_t) + (size_t) ne02*ne20*sizeof(uint16_t);
+    // per expert: entry count, then the next free place of its slice
+    res.smem = (size_t) ne02*sizeof(uint32_t);
     res.smem = GGML_PAD(res.smem, 16);
 
     return res;
@@ -1529,11 +1529,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q2_K;
                 nr0 = N_R0_Q2_K;
+                if (ne00 == 512) {
+                    suffix = "_rg2";
+                    nr0 *= 2;
+                }
             } break;
         case GGML_TYPE_Q3_K:
             {
                 nsg = N_SG_Q3_K;
                 nr0 = N_R0_Q3_K;
+                if (ne00 == 512) {
+                    suffix = "_rg2";
+                    nr0 *= 2;
+                }
             } break;
         case GGML_TYPE_Q4_K:
             {

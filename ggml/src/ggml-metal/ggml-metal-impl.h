@@ -622,6 +622,7 @@ typedef struct {
     uint64_t nb1;
     uint64_t nb2;
     uint64_t nb21;
+    int32_t  ne20;
 } ggml_metal_kargs_mul_mm_id_zero;
 
 typedef struct {
