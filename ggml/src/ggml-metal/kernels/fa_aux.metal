@@ -387,6 +387,55 @@ kernel void kernel_flash_attn_ext_vec_idx(
     }
 }
 
+// list the blocks of 8 KV cells that at least one of the Q rows of a query tile can see (ascending order)
+// a -1 ends the list, unless the list is full
+kernel void kernel_flash_attn_ext_idx(
+        constant ggml_metal_kargs_flash_attn_ext_vec_idx & args,
+        device const char * mask,
+        device       int  * idx,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        uint3   ntgpg[[threadgroups_per_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short Q  = OP_FLASH_ATTN_EXT_NQPSG;
+
+    const int i1 = tgpig[0]*Q;
+    const int i2 = tgpig[1];
+    const int i3 = tgpig[2];
+
+    const int n_max = Q*args.n_kv_max_padded;
+    const int n_blk = args.ne30/8;
+
+    device const char * pm   = mask + i1*args.nb31 + i2*args.nb32 + i3*args.nb33;
+    device       int  * pidx = idx + (((int64_t)i3*args.ne32 + i2)*ntgpg[0] + tgpig[0])*n_max;
+
+    int n = 0;
+    for (int ib0 = 0; ib0 < n_blk; ib0 += NW) {
+        const int ib = ib0 + tiisg;
+
+        half4 mmax = -MAXHALF;
+        if (ib < n_blk) {
+            for (short j = 0; j < Q && i1 + j < args.ne31; ++j) {
+                device const half4 * m4 = (device const half4 *) (pm + j*args.nb31) + 2*ib;
+
+                mmax = max(mmax, max(m4[0], m4[1]));
+            }
+        }
+
+        const int live = any(mmax > -MAXHALF);
+        const int pos  = n + simd_prefix_exclusive_sum(live);
+        if (live && pos < n_max) {
+            pidx[pos] = ib;
+        }
+        n += simd_sum(live);
+    }
+
+    // complete the last chunk of 8 blocks and start the next one with the end mark
+    for (int i = n + tiisg; i <= (n + 7)/8*8 && i < n_max; i += NW) {
+        pidx[i] = -1;
+    }
+}
+
 constant int32_t FC_flash_attn_ext_vec_reduce_DV  [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 0)]];
 constant int32_t FC_flash_attn_ext_vec_reduce_NWG [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 1)]];
 

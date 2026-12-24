@@ -1383,8 +1383,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(g
         ggml_metal_cv_free(cv);
     }
 
-    // per expert: entry count + base offset, followed by the staging of the ids of ntg tokens
-    res.smem = 2*(size_t) ne02*sizeof(uint32_t) + (size_t) ne02*ne20*sizeof(uint16_t);
+    // per expert: entry count, then the next free place of its slice
+    res.smem = (size_t) ne02*sizeof(uint32_t);
     res.smem = GGML_PAD(res.smem, 16);
 
     return res;
@@ -1529,11 +1529,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q2_K;
                 nr0 = N_R0_Q2_K;
+                if (ne00 == 512) {
+                    suffix = "_rg2";
+                    nr0 *= 2;
+                }
             } break;
         case GGML_TYPE_Q3_K:
             {
                 nsg = N_SG_Q3_K;
                 nr0 = N_R0_Q3_K;
+                if (ne00 == 512) {
+                    suffix = "_rg2";
+                    nr0 *= 2;
+                }
             } break;
         case GGML_TYPE_Q4_K:
             {
@@ -2079,6 +2087,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         bool    has_bias,
         bool    has_scap,
         bool    has_kvpad,
+        bool    has_idx,
         int32_t nsg,
         enum ggml_type kv_type,
         int32_t ns10,
@@ -2102,13 +2111,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
             dk,
             dv);
 
-    snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_bcm=%d_ns10=%d_ns20=%d_nsg=%d",
+    snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_idx=%d_bcm=%d_ns10=%d_ns20=%d_nsg=%d",
             base,
             has_mask,
             has_sinks,
             has_bias,
             has_scap,
             has_kvpad,
+            has_idx,
             bc_mask,
             ns10,
             ns20,
@@ -2123,6 +2133,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         ggml_metal_cv_set_bool(cv, has_bias,  FC_FLASH_ATTN_EXT + 2);
         ggml_metal_cv_set_bool(cv, has_scap,  FC_FLASH_ATTN_EXT + 3);
         ggml_metal_cv_set_bool(cv, has_kvpad, FC_FLASH_ATTN_EXT + 4);
+        ggml_metal_cv_set_bool(cv, has_idx,   FC_FLASH_ATTN_EXT + 5);
 
         ggml_metal_cv_set_bool(cv, bc_mask, FC_FLASH_ATTN_EXT + 10);
 
@@ -2162,13 +2173,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_r
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(
         ggml_metal_library_t lib,
-        const ggml_tensor * op) {
+        const ggml_tensor * op,
+        bool per_tile) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
     assert(op->src[3]);
 
     char name[256];
 
-    snprintf(name, 256, "kernel_flash_attn_ext_vec_idx");
+    snprintf(name, 256, "kernel_flash_attn_ext%s_idx", per_tile ? "" : "_vec");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {

@@ -4195,6 +4195,12 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // with many busy slots a draft costs more time than it saves
+        bool draft_new = true;
+        if (const int n_slots_max = params_base.speculative.draft.n_slots_max; n_slots_max > 0) {
+            draft_new = std::count_if(slots.begin(), slots.end(), [](const server_slot & slot) { return slot.is_processing(); }) <= n_slots_max;
+        }
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -4222,7 +4228,8 @@ private:
 
                 const int n_draft_max = slot.get_n_draft_max();
 
-                if (n_draft_max > 0) {
+                // a partial draft that waits for its replay is always finished
+                if (n_draft_max > 0 && (draft_new || !slot.spec_draft.empty())) {
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them
