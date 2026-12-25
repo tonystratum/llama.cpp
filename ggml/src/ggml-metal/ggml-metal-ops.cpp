@@ -2083,6 +2083,26 @@ int ggml_metal_op_rwkv(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// number of blocks of 8 tokens to run with matrix multiplications, 0 for the regular kernel only
+static int ggml_metal_op_gated_delta_net_n_blk(const ggml_tensor * op) {
+    const int64_t S_v  = op->src[2]->ne[0];
+    const int64_t n_t  = op->src[2]->ne[2];
+    const bool    keep = op->src[6] && ggml_get_op_params_i32(op, 2);
+
+    const bool ok = (S_v == 64 || S_v == 128) && op->src[3]->ne[0] == 1 && ggml_get_op_params_i32(op, 0) == 1 && !keep;
+
+    return ok ? n_t/8 : 0;
+}
+
+// the 6 8x8 matrices per head and block of kernel_gated_delta_net_blk_coef
+static size_t ggml_metal_op_gated_delta_net_blk_size(const ggml_tensor * op) {
+    return ggml_metal_op_gated_delta_net_n_blk(op)*op->src[2]->ne[1]*6*64*sizeof(float);
+}
+
+size_t ggml_metal_op_gated_delta_net_extra(const ggml_tensor * op) {
+    return ggml_metal_op_gated_delta_net_blk_size(op)*op->src[2]->ne[3];
+}
+
 int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2185,6 +2205,100 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.nb82   =*/ pgb ? pgb->nb[2] : 0,
         /*.nb83   =*/ pgb ? pgb->nb[3] : 0,
     };
+
+    const int n_blk = ggml_metal_op_gated_delta_net_n_blk(op);
+
+    if (n_blk > 0) {
+        // the regular kernel runs the replay and the first ne22 % 8 tokens, then the block kernel runs the rest
+        const int  n_first = ne22 - 8*n_blk;
+        const bool first   = pk || n_first > 0;
+
+        const size_t size_attn  = sizeof(float)*ne20*ne21*ne22;
+        const size_t size_state = sizeof(float)*ne20*ne20*ne21;
+
+        auto at = [](ggml_metal_buffer_id bid, size_t offs) {
+            bid.offs += offs;
+            return bid;
+        };
+
+        auto src = [&](int i, int i23, size_t t) {
+            const ggml_tensor * x = op->src[i];
+            return at(ggml_metal_get_buffer_id(x), i23*x->nb[3] + t*x->nb[2]);
+        };
+
+        const auto bid_dst   = ggml_metal_get_buffer_id(op);
+        const auto bid_state = n_fuse > 1 ? bid_out : at(bid_dst, size_attn*ne23);
+
+        ggml_metal_kargs_gated_delta_net args1 = args;
+        args1.ne22   = n_first;
+        args1.ne23   = 1;
+        args1.nb_out = 1; // the state goes to its own buffer
+
+        ggml_metal_kargs_gated_delta_net args2 = args1;
+        args2.ne22   = 8*n_blk;
+
+        auto pipeline_coef = ggml_metal_library_get_pipeline(lib, "kernel_gated_delta_net_blk_coef");
+        if (!pipeline_coef.pipeline) {
+            pipeline_coef = ggml_metal_library_compile_pipeline(lib, "kernel_gated_delta_net_blk_coef", "kernel_gated_delta_net_blk_coef", nullptr);
+        }
+
+        const char * name_blk = ne20 == 64 ? "kernel_gated_delta_net_blk_64" : "kernel_gated_delta_net_blk_128";
+
+        auto pipeline_blk = ggml_metal_library_get_pipeline(lib, name_blk);
+        if (!pipeline_blk.pipeline) {
+            pipeline_blk = ggml_metal_library_compile_pipeline(lib, name_blk, name_blk, nullptr);
+        }
+
+        for (int i23 = 0; i23 < ne23; ++i23) {
+            const auto bid_coef = at(bid_dst, ggml_nbytes(op) + i23*ggml_metal_op_gated_delta_net_blk_size(op));
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline_coef);
+            ggml_metal_encoder_set_bytes   (enc, &args2, sizeof(args2), 0);
+            ggml_metal_encoder_set_buffer  (enc, src(0, i23, n_first), 1);
+            ggml_metal_encoder_set_buffer  (enc, src(1, i23, n_first), 2);
+            ggml_metal_encoder_set_buffer  (enc, src(3, i23, n_first), 3);
+            ggml_metal_encoder_set_buffer  (enc, src(4, i23, n_first), 4);
+            ggml_metal_encoder_set_buffer  (enc, bid_coef, 5);
+
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, 2*64*sizeof(float), 0);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, n_blk, ne21, 1, 32, 1, 1);
+
+            if (first) {
+                ggml_metal_encoder_set_pipeline(enc, pipeline);
+                ggml_metal_encoder_set_bytes   (enc, &args1, sizeof(args1), 0);
+                for (int i = 0; i < 6; ++i) {
+                    ggml_metal_encoder_set_buffer(enc, src(i, i23, 0), 1 + i);
+                }
+                ggml_metal_encoder_set_buffer(enc, at(bid_dst, i23*size_attn), 7);
+                ggml_metal_encoder_set_buffer(enc, at(bid_state, i23*size_state), 8);
+                for (int i = 6; i < 9; ++i) {
+                    ggml_metal_encoder_set_buffer(enc, src(pk ? i : 0, i23, 0), 3 + i);
+                }
+                ggml_metal_encoder_set_buffer(enc, at(ggml_metal_get_buffer_id(rep ? rep : op->src[0]), rep ? i23*sizeof(int32_t) : 0), 12);
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, ne20/pipeline.nsg, ne21, 1, 32, pipeline.nsg, 1);
+            }
+        }
+
+        ggml_metal_op_concurrency_reset(ctx);
+
+        for (int i23 = 0; i23 < ne23; ++i23) {
+            ggml_metal_encoder_set_pipeline(enc, pipeline_blk);
+            ggml_metal_encoder_set_bytes   (enc, &args2, sizeof(args2), 0);
+            ggml_metal_encoder_set_buffer  (enc, src(0, i23, n_first), 1);
+            ggml_metal_encoder_set_buffer  (enc, src(1, i23, n_first), 2);
+            ggml_metal_encoder_set_buffer  (enc, src(2, i23, n_first), 3);
+            ggml_metal_encoder_set_buffer  (enc, at(bid_dst, ggml_nbytes(op) + i23*ggml_metal_op_gated_delta_net_blk_size(op)), 4);
+            ggml_metal_encoder_set_buffer  (enc, first ? at(bid_state, i23*size_state) : src(5, i23, 0), 5);
+            ggml_metal_encoder_set_buffer  (enc, at(bid_dst, i23*size_attn + sizeof(float)*ne20*ne21*n_first), 6);
+            ggml_metal_encoder_set_buffer  (enc, at(bid_state, i23*size_state), 7);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne20/(8*4), ne21, 1, 32, 4, 1); // 8 rows per simdgroup
+        }
+
+        return n_fuse;
+    }
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args),                  ida++); // args

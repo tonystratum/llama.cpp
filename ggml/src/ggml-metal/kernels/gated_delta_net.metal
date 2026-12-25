@@ -324,3 +324,254 @@ template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta
 template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float2, 2>;
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float4, 4>;
 #endif
+
+// long inputs: run 8 tokens at a time with matrix multiplications instead of one by one
+//
+// per head, with the state M (rows: value dims, columns: key dims), the decays g and the tokens t of a block:
+//   s_t = g_t*M_t-1*k_t, d_t = b_t*(v_t - s_t), M_t = g_t*M_t-1 + d_t*k_t^T, y_t = scale*M_t*q_t
+// with c_ut = g_u+1*...*g_t and G_t = g_0*...*g_t, unrolled from the state M at the start of the block:
+//   d_t = b_t*(v_t - G_t*M*k_t - sum_u<t c_ut*(k_u.k_t)*d_u)  ->  D = (V - M*K^T*diag(G))*P
+//   y_t = scale*(G_t*M*q_t + sum_u<=t c_ut*(k_u.q_t)*d_u)     ->  Y = M*Q^T*diag(scale*G) + D*W
+//   M'  = G_7*M + D*diag(c_u7)*K
+// P and W do not depend on the rows of the state, so the first kernel computes them once per head
+// both kernels run one sequence
+
+struct gdn_blk {
+    float p [64]; // P
+    float pg[64]; // -diag(G)*P
+    float w [64]; // W (scaled)
+    float gs[64]; // diag(scale*G)
+    float e [64]; // diag(c_u7)
+    float g [64]; // diag(G_7)
+};
+
+kernel void kernel_gated_delta_net_blk_coef(
+        constant ggml_metal_kargs_gated_delta_net & args,
+        device const float * q,
+        device const float * k,
+        device const float * g,
+        device const float * b,
+        device     gdn_blk * coef,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        threadgroup  float * shmem[[threadgroup(0)]]) {
+    const int ib  = tgpig.x; // block of 8 tokens
+    const int i21 = tgpig.y; // head
+
+    const int S_v = args.ne20;
+
+    device const float * q_ptr = q + (i21%args.ne01)*(args.nb01/4) + ib*8*args.ns02;
+    device const float * k_ptr = k + (i21%args.ne11)*(args.nb11/4) + ib*8*args.ns12;
+
+    const int i0 = ib*8*args.ne21 + i21;
+
+    simdgroup_float8x8 mkk = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    simdgroup_float8x8 mkq = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+    for (short i = 0; i < S_v; i += 8) {
+        simdgroup_float8x8 mk, mkt, mqt;
+
+        simdgroup_load(mk,  k_ptr + i, args.ns12);
+        simdgroup_load(mkt, k_ptr + i, args.ns12, 0, true);
+        simdgroup_load(mqt, q_ptr + i, args.ns02, 0, true);
+
+        simdgroup_multiply_accumulate(mkk, mk, mkt, mkk);
+        simdgroup_multiply_accumulate(mkq, mk, mqt, mkq);
+    }
+
+    threadgroup float * kk = shmem;      // kk[8*u + t] = k_u.k_t
+    threadgroup float * kq = shmem + 64;
+
+    simdgroup_store(mkk, kk, 8);
+    simdgroup_store(mkq, kq, 8);
+
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg >= 8) {
+        return;
+    }
+
+    // each thread computes one row u of all matrices
+    const short u = tiisg;
+
+    const float scale = 1.0f/sqrt((float) S_v);
+
+    float ge[8]; // decays
+    float be[8];
+
+    for (short t = 0; t < 8; ++t) {
+        ge[t] = exp(g[i0 + t*args.ne21]);
+        be[t] =     b[i0 + t*args.ne21];
+    }
+
+    float G = 1.0f; // G_u
+    for (short t = 0; t <= u; ++t) {
+        G *= ge[t];
+    }
+
+    float c7 = 1.0f; // c_u7
+    for (short t = u + 1; t < 8; ++t) {
+        c7 *= ge[t];
+    }
+
+    device gdn_blk & r = coef[i21*(args.ne22/8) + ib];
+
+    // row u of X = (I + N)^-1, where N_st = c_st*(k_s.k_t)*b_t for s < t
+    float x[8];
+
+    float c = 1.0f; // c_ut
+    for (short t = 0; t < 8; ++t) {
+        x[t] = t == u ? 1.0f : 0.0f;
+
+        if (t > u) {
+            c *= ge[t];
+
+            float sum = 0.0f;
+            float cs  = 1.0f; // c_st
+            for (short s = t - 1; s >= u; --s) {
+                cs  *= ge[s + 1];
+                sum += x[s]*cs*kk[8*s + t];
+            }
+            x[t] = -sum*be[t];
+        }
+
+        const float p = be[u]*x[t];
+
+        r.p [8*u + t] = p;
+        r.pg[8*u + t] = -G*p;
+        r.w [8*u + t] = t >= u ? scale*c*kq[8*u + t] : 0.0f;
+        r.gs[8*u + t] = t == u ? scale*G : 0.0f;
+        r.e [8*u + t] = t == u ? c7      : 0.0f;
+        r.g [8*u + t] = t == u ? G*c7    : 0.0f;
+    }
+}
+
+template<short S_v>
+kernel void kernel_gated_delta_net_blk_impl(
+        constant ggml_metal_kargs_gated_delta_net & args,
+        device const float   * q,
+        device const float   * k,
+        device const float   * v,
+        device const gdn_blk * coef,
+        device const float   * s,
+        device       float   * dst,
+        device       float   * dst_state,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short NM  = S_v/8;
+    constexpr short NSG = 4; // simdgroups per threadgroup !! sync with the dispatch !!
+
+    const int i20 = (tgpig.x*NSG + sgitg)*8; // first of 8 rows of the state
+    const int i21 = tgpig.y;   // head
+
+    const int is = (i21*S_v + i20)*S_v;
+
+    const int n_blk = args.ne22/8;
+
+    device const float * q_ptr = q + (i21%args.ne01)*(args.nb01/4);
+    device const float * k_ptr = k + (i21%args.ne11)*(args.nb11/4);
+    device const float * v_ptr = v + i21*(args.nb21/4) + i20;
+
+    device float * y_ptr = dst + i21*S_v + i20;
+
+    coef += i21*n_blk;
+
+    // K and Q of a block, reading them from device memory for every multiplication is slow
+    threadgroup float4 sk4[2*S_v];
+    threadgroup float4 sq4[2*S_v];
+
+    threadgroup float * sk = (threadgroup float *) sk4;
+    threadgroup float * sq = (threadgroup float *) sq4;
+
+    simdgroup_float8x8 ms[NM]; // the state is gs*ms, scaling the matrices in every block is slow
+    float gs = 1.0f;
+
+    FOR_UNROLL (short j = 0; j < NM; ++j) {
+        simdgroup_load(ms[j], s + is + 8*j, S_v);
+    }
+
+    for (int ib = 0; ib < n_blk; ++ib) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tiisg < S_v/4) {
+            FOR_UNROLL (short t = sgitg; t < 8; t += NSG) {
+                sk4[t*(S_v/4) + tiisg] = ((device const float4 *) (k_ptr + t*args.ns12))[tiisg];
+                sq4[t*(S_v/4) + tiisg] = ((device const float4 *) (q_ptr + t*args.ns02))[tiisg];
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 mx, my;
+
+        simdgroup_float8x8 ma = make_filled_simdgroup_matrix<float, 8>(0.0f); // M*K^T
+        simdgroup_float8x8 mc = make_filled_simdgroup_matrix<float, 8>(0.0f); // M*Q^T
+
+        FOR_UNROLL (short j = 0; j < NM; ++j) {
+            simdgroup_load(mx, sk + 8*j, S_v, 0, true);
+            simdgroup_load(my, sq + 8*j, S_v, 0, true);
+
+            simdgroup_multiply_accumulate(ma, ms[j], mx, ma);
+            simdgroup_multiply_accumulate(mc, ms[j], my, mc);
+        }
+
+        simdgroup_float8x8 md;
+
+        simdgroup_multiply(ma, ma, simdgroup_float8x8(gs));
+        simdgroup_multiply(mc, mc, simdgroup_float8x8(gs));
+
+        simdgroup_load(mx, v_ptr, args.ns22, 0, true);
+        simdgroup_load(my, coef->p, 8);
+        simdgroup_multiply(md, mx, my);
+
+        simdgroup_load(my, coef->pg, 8);
+        simdgroup_multiply_accumulate(md, ma, my, md);
+
+        simdgroup_load(my, coef->gs, 8);
+        simdgroup_multiply(mx, mc, my);
+
+        simdgroup_load(my, coef->w, 8);
+        simdgroup_multiply_accumulate(mx, md, my, mx);
+
+        simdgroup_store(mx, y_ptr, args.ne21*S_v, 0, true);
+
+        simdgroup_load(my, coef->e, 8);
+        simdgroup_multiply(md, md, my);
+
+        gs *= coef->g[0];
+
+        // fold a small scale into the matrices, 1/gs must stay finite
+        if (gs < 1e-10f) {
+            FOR_UNROLL (short j = 0; j < NM; ++j) {
+                simdgroup_multiply(ms[j], ms[j], simdgroup_float8x8(gs));
+            }
+            gs = 1.0f;
+        }
+
+        simdgroup_multiply(md, md, simdgroup_float8x8(1.0f/gs));
+
+        FOR_UNROLL (short j = 0; j < NM; ++j) {
+            simdgroup_load(mx, sk + 8*j, S_v);
+
+            simdgroup_multiply_accumulate(ms[j], md, mx, ms[j]);
+        }
+
+        q_ptr += 8*args.ns02;
+        k_ptr += 8*args.ns12;
+        v_ptr += 8*args.ns22;
+        y_ptr += 8*args.ne21*S_v;
+
+        coef++;
+    }
+
+    FOR_UNROLL (short j = 0; j < NM; ++j) {
+        simdgroup_multiply(ms[j], ms[j], simdgroup_float8x8(gs));
+        simdgroup_store(ms[j], dst_state + is + 8*j, S_v);
+    }
+}
+
+typedef decltype(kernel_gated_delta_net_blk_impl<128>) kernel_gated_delta_net_blk_t;
+
+template [[host_name("kernel_gated_delta_net_blk_64")]]  kernel kernel_gated_delta_net_blk_t kernel_gated_delta_net_blk_impl<64>;
+template [[host_name("kernel_gated_delta_net_blk_128")]] kernel kernel_gated_delta_net_blk_t kernel_gated_delta_net_blk_impl<128>;
