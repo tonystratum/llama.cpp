@@ -387,7 +387,7 @@ kernel void kernel_flash_attn_ext_vec_idx(
     }
 }
 
-// list the blocks of 8 KV cells that at least one of the Q rows of a query tile can see (ascending order)
+// list the pools of 4 KV cells that at least one of the Q rows of a query tile can see (ascending order)
 // a -1 ends the list, unless the list is full
 kernel void kernel_flash_attn_ext_idx(
         constant ggml_metal_kargs_flash_attn_ext_vec_idx & args,
@@ -404,7 +404,7 @@ kernel void kernel_flash_attn_ext_idx(
     const int i3 = tgpig[2];
 
     const int n_max = Q*args.n_kv_max_padded;
-    const int n_blk = args.ne30/8;
+    const int n_blk = args.ne30/4;
 
     device const char * pm   = mask + i1*args.nb31 + i2*args.nb32 + i3*args.nb33;
     device       int  * pidx = idx + (((int64_t)i3*args.ne32 + i2)*ntgpg[0] + tgpig[0])*n_max;
@@ -416,9 +416,7 @@ kernel void kernel_flash_attn_ext_idx(
         half4 mmax = -MAXHALF;
         if (ib < n_blk) {
             for (short j = 0; j < Q && i1 + j < args.ne31; ++j) {
-                device const half4 * m4 = (device const half4 *) (pm + j*args.nb31) + 2*ib;
-
-                mmax = max(mmax, max(m4[0], m4[1]));
+                mmax = max(mmax, ((device const half4 *) (pm + j*args.nb31))[ib]);
             }
         }
 
@@ -430,8 +428,8 @@ kernel void kernel_flash_attn_ext_idx(
         n += simd_sum(live);
     }
 
-    // complete the last chunk of 8 blocks and start the next one with the end mark
-    for (int i = n + tiisg; i <= (n + 7)/8*8 && i < n_max; i += NW) {
+    // complete the last chunk of 16 pools and start the next one with the end mark
+    for (int i = n + tiisg; i <= (n + 15)/16*16 && i < n_max; i += NW) {
         pidx[i] = -1;
     }
 }

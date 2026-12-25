@@ -3828,7 +3828,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     // prompts with long selections (Qwen QSA): neighbouring tokens select mostly the same cells, so a tile of 8 queries
     // over the union of their cells is faster than one index list per query
     // shortcut: 1024 is a guess between QSA (2050) and DeepSeek/GLM (512), measure the latter before lowering it
-    const bool use_tile_idx = use_sparse && !use_vec && n_kv_max_sparse >= 1024 && op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_F16 && ne11 % 8 == 0;
+    const bool use_tile_idx = use_sparse && !use_vec && n_kv_max_sparse >= 1024 && op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_F16 && ne11 % 4 == 0 &&
+        ne00 % 64 == 0 && ne00 <= 256 && ne20 <= 256; // the copies of K and V must fit in the scratch
 
     // with kv_rows, the non-vec path gathers the referenced rows into a contiguous buffer of the
     // attention type - quantized KV is first dequantized with the F16 pass
@@ -4213,11 +4214,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_op_concurrency_reset(ctx);
         }
 
-        const int need_scratch = (ggml_is_quantized(kv_type) || kv_type == GGML_TYPE_F8_E4M3) ? 1 : 0;
+        const int need_scratch = (ggml_is_quantized(kv_type) || kv_type == GGML_TYPE_F8_E4M3 || use_tile_idx) ? 1 : 0;
 
         // shared memory layout (halfs unless noted):
         //   queries/attn/result: Q*(DK + 2*PAD2(DV,64) + 4*C)
-        //   quantized KV scratch: 16*32*NSG (only when need_scratch)
+        //   KV scratch: 16*32*NSG (only when need_scratch)
         const int64_t dv_pad = GGML_PAD(ne20, 64);
 
         auto fa_smem = [&](int32_t nsg) -> size_t {
@@ -4245,7 +4246,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.nb01          =*/ nb01,
             /*.nb02          =*/ nb02,
             /*.nb03          =*/ nb03,
-            /*.ne11          =*/ use_tile_idx ? 8*nqptg*n_kv_max_padded : (int32_t) ne11_attn,
+            /*.ne11          =*/ use_tile_idx ? 4*nqptg*n_kv_max_padded : (int32_t) ne11_attn,
             /*.ne_12_2       =*/ ne12,
             /*.ne_12_3       =*/ has_rows ? ne03 : ne13, // the gathered K/V holds one copy per stream
             /*.ns10          =*/ ns10,

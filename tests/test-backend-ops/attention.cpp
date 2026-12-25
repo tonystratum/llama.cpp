@@ -1888,8 +1888,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
     test_cases.emplace_back(new test_flash_attn_ext_swa(2, 6, 2048, 8, 512, 129));
 
-    // long selections: partial query tiles, kv not a multiple of 64, unused blocks of cells, streams, small heads
-    for (int64_t kv : {2056, 32768}) {
+    // long selections: partial query tiles, odd number of pools, unused pools, streams, small heads
+    for (int64_t kv : {2052, 32768}) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 1024));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 2}, kv, 20, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 1024));
         test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 2, {2, 1}, kv, 33, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 1024));
